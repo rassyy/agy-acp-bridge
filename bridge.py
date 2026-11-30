@@ -479,11 +479,24 @@ class AgyWorker:
                     sess_key, cut = self._find_session(hashes, model or "")
                     if sess_key is not None:
                         sid = self.sessions[sess_key]["sid"]
-                        self.sessions[sess_key]["last"] = time.time()
-                        reused = True
-                        self.stats["hit"] += 1
-                        log(f"[{self.profile}] cache HIT model={model} hashes_len={len(hashes)} tail_cut={cut}")
-                        prompt_text, images = flatten(segments[cut:])
+                        stored_model = self.sessions[sess_key].get("model", "")
+                        # Verify the session still targets the correct model before reusing.
+                        # AGY's internal model remapping can silently switch models, so we
+                        # force-set it again even on cache-hit to guarantee state integrity.
+                        try:
+                            self.rpc("session/set_model", {"sessionId": sid, "modelId": model}, 15)
+                        except Exception as e:
+                            log(f"[{self.profile}] cache HIT but set_model failed ({e}), recreating session")
+                            # set_model failed on reused session → abandon it, start fresh
+                            self._drop_session_by_sid(sid, f"set_model_validation_failed")
+                            sid = None
+                            reused = False
+                        else:
+                            self.sessions[sess_key]["last"] = time.time()
+                            reused = True
+                            self.stats["hit"] += 1
+                            log(f"[{self.profile}] cache HIT model={model} hashes_len={len(hashes)} tail_cut={cut}")
+                            prompt_text, images = flatten(segments[cut:])
                     else:
                         prompt_text, images = flatten(segments)
                         self.stats["miss"] += 1
@@ -626,6 +639,7 @@ class AgyWorker:
                             entry = self.sessions.pop(sess_key)
                             entry["hashes"] = hashes
                             entry["last"] = time.time()
+                            entry["model"] = model or ""  # track actual model used
                             self.sessions[(model or "", hashes)] = entry
                         log(f"[{self.profile}] turn cache="
                             f"{'hit' if reused else 'miss'} sent={len(prompt_text)}B "
