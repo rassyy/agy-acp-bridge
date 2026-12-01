@@ -262,30 +262,11 @@ class AgyWorker:
     # a strict prefix of the incoming ones (a branch or an edit misses).
 
     def _find_session(self, hashes, model):
-        """Find a cached session whose history is a prefix of the incoming messages.
-
-        FIX (2026-11-30): Reject sessions from different models strictly. The old
-        code allowed `model==""` to match any stored session, which meant flash and
-        hydrogen conversations could cross-contaminate each other when ACP's internal
-        model mapping was normalized. Now every lookup requires an exact non-empty
-        model match, and only considers *completed* sessions (not mid-turn).
-        """
-        # If caller didn't specify a model, never reuse a session — too risky
-        # because agy internally may remap "" -> "gemini-*" and we'd pick up the
-        # wrong agent's context.
-        if not model:
-            return None, 0
         for key, e in list(self.sessions.items()):
-            # Strict model match — no partial/prefix matching, no wildcard on ""
-            if e.get("model", "") != model:
+            if e["model"] != model:
                 continue
-            h = e.get("hashes")
-            if not h:
-                continue
-            # Only extend if stored history is a strict prefix of incoming hashes
-            if len(hashes) <= len(h):
-                continue
-            if hashes[:len(h)] == h:
+            h = e["hashes"]
+            if h and len(hashes) > len(h) and hashes[:len(h)] == h:
                 return key, len(h)
         return None, 0
 
@@ -314,27 +295,13 @@ class AgyWorker:
             pass
 
     def _cleanup_sessions(self):
-        """Drop idle and excess sessions.
-
-        FIX (2026-11-30): Don't use LRU eviction under high load — it can drop
-        completed sessions prematurely and leave stale ones. Instead, only evict
-        the most recently created session when SESSION_MAX is exceeded, because
-        the newest session is the least likely to be extended again. Also never
-        evict a session that has no stored hashes (still being initialized).
-        """
         now = time.time()
         for k, e in list(self.sessions.items()):
             if now - e["last"] > SESSION_IDLE:
                 self._drop_session(k, "idle")
         while len(self.sessions) > SESSION_MAX:
-            # Drop the LEAST recent FIRST — older sessions have already aged out
-            # enough to be safely closed; new sessions should stay for extension.
-            candidates = [(k, e["last"]) for k, e in self.sessions.items()
-                          if e.get("hashes")]  # skip incomplete
-            if not candidates:
-                break  # all sessions are incomplete, don't kill them
-            oldest_key = min(candidates, key=lambda x: x[1])[0]
-            self._drop_session(oldest_key, "lru")
+            oldest = min(self.sessions.items(), key=lambda kv: kv[1]["last"])[0]
+            self._drop_session(oldest, "lru")
 
     def _set_tool_mode(self, sid, client_tools):
         """Tell the PreToolUse hook whether this session's client declared tools.
@@ -482,12 +449,10 @@ class AgyWorker:
                         self.sessions[sess_key]["last"] = time.time()
                         reused = True
                         self.stats["hit"] += 1
-                        log(f"[{self.profile}] cache HIT model={model} hashes_len={len(hashes)} tail_cut={cut}")
                         prompt_text, images = flatten(segments[cut:])
                     else:
                         prompt_text, images = flatten(segments)
                         self.stats["miss"] += 1
-                        log(f"[{self.profile}] cache MISS model={model} total_hashes={len(hashes)}")
                 if suffix:
                     prompt_text += suffix
                 if sid is None:
